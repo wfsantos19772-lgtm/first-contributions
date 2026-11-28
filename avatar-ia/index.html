@@ -334,16 +334,38 @@ async function askAI(){
     if (!r.ok) throw new Error('Claude: ' + (d.error && d.error.message || r.status));
     return (d.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
   }
-  const model = $('modelIn').value.trim() || 'gemini-flash-latest';
-  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(key), {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({systemInstruction:{parts:[{text: sysPrompt()}]},
-      contents: hist.map(m => ({role: m.role === 'assistant' ? 'model' : 'user', parts:[{text: m.content}]})),
-      generationConfig:{maxOutputTokens: 1024}})});
-  const d = await r.json();
-  if (!r.ok) throw new Error('Gemini: ' + (d.error && d.error.message || r.status));
-  const parts = (((d.candidates || [])[0] || {}).content || {}).parts || [];
-  return parts.filter(p => p.text && !p.thought).map(p => p.text).join('').trim() || 'Desculpe, não consegui responder agora.';
+  const chosen = $('modelIn').value.trim();
+  // fallback chain: if one model is busy/unavailable, try the next
+  const models = [...new Set([chosen || 'gemini-flash-latest', 'gemini-flash-lite-latest', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.1-flash-lite'])];
+  const body = JSON.stringify({systemInstruction:{parts:[{text: sysPrompt()}]},
+    contents: hist.map(m => ({role: m.role === 'assistant' ? 'model' : 'user', parts:[{text: m.content}]})),
+    generationConfig:{maxOutputTokens: 1024}});
+  let lastErr = '';
+  for (let i = 0; i < models.length; i++){
+    for (let attempt = 0; attempt < 2; attempt++){
+      let r, d;
+      try {
+        r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(models[i]) + ':generateContent?key=' + encodeURIComponent(key),
+          {method:'POST', headers:{'Content-Type':'application/json'}, body});
+        d = await r.json();
+      } catch(e){ lastErr = 'sem conexão'; await new Promise(z => setTimeout(z, 1200)); continue; }
+      if (r.ok){
+        const parts = (((d.candidates || [])[0] || {}).content || {}).parts || [];
+        const txt = parts.filter(p => p.text && !p.thought).map(p => p.text).join('').trim();
+        if (txt) return txt;
+        lastErr = 'resposta vazia'; break;
+      }
+      lastErr = (d && d.error && d.error.message) || ('erro ' + r.status);
+      if (r.status === 400 && /api key/i.test(lastErr)) throw new Error('Gemini: a chave da API parece inválida. Confira em ⚙️ Ajustes.');
+      if (r.status === 403) throw new Error('Gemini: ' + lastErr);
+      const busy = r.status === 429 || r.status === 503 || r.status === 500 || /demand|overload|unavailable|exhausted/i.test(lastErr);
+      if (r.status === 404 || !busy) break;              // model not available: next model
+      setStatus('IA ocupada, tentando de novo…', 'thinking');
+      await new Promise(z => setTimeout(z, attempt ? 2500 : 1200));
+    }
+    if (i < models.length - 1) setStatus('Trocando para outro modelo…', 'thinking');
+  }
+  throw new Error('Gemini: todos os modelos estão ocupados agora (' + lastErr + '). Tente de novo em alguns minutos.');
 }
 
 // ---------- voice output (system voices) ----------

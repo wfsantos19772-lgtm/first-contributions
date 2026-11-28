@@ -60,6 +60,7 @@
       <button class="small" id="muteBtn">🔊 Voz</button>
       <button class="small" id="newBtn">🗑 Nova conversa</button>
       <button class="small" id="cfgBtn">⚙️ Ajustes</button>
+      <button class="small" id="hearBtn">🔈 Testar som</button>
     </div>
   </section>
   <div class="msgs" id="msgs"></div>
@@ -391,24 +392,40 @@ if ('speechSynthesis' in window){ loadVoices(); speechSynthesis.onvoiceschanged 
 function speak(text){
   return new Promise(res => {
     if (!voiceOn || !('speechSynthesis' in window) || !text) return res();
-    speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    const v = voices.find(v => v.name === $('voiceSel').value) || voices.find(v => /^pt/i.test(v.lang));
-    if (v){ u.voice = v; u.lang = v.lang; } else u.lang = 'pt-BR';
-    u.rate = +$('rateIn').value; u.pitch = +$('pitchIn').value;
-    const tl = timeline(text);
-    let done = false; const finish = () => { if (done) return; done = true; speaking = false; res(); };
-    u.onstart = () => { lip.unitsPerSec = 13.5 * u.rate; lipStartLine(text); speaking = true; setStatus('Falando…', 'speaking'); };
-    u.onboundary = ev => { if (typeof ev.charIndex !== 'number') return;
-      const fr = tl.frames[Math.min(ev.charIndex, tl.frames.length-1)]; lip.posMs = fr.t / lip.unitsPerSec * 1000; lip.posAt = performance.now(); };
-    u.onend = u.onerror = finish;
-    // safety net (some iOS versions never fire onend)
-    setTimeout(finish, 4000 + text.length * 120 / u.rate);
-    speechSynthesis.speak(u);
+    const synth = window.speechSynthesis;
+    // iOS: cancel() immediately followed by speak() can silently drop the speech
+    const wasBusy = synth.speaking || synth.pending;
+    if (wasBusy) synth.cancel();
+    const go = (useVoice) => {
+      const u = new SpeechSynthesisUtterance(text);
+      const v = useVoice && (voices.find(v => v.name === $('voiceSel').value) || voices.find(v => /^pt/i.test(v.lang)));
+      if (v){ u.voice = v; u.lang = v.lang; } else u.lang = 'pt-BR';
+      u.rate = +$('rateIn').value; u.pitch = +$('pitchIn').value; u.volume = 1;
+      const tl = timeline(text);
+      let done = false, started = false;
+      const finish = () => { if (done) return; done = true; speaking = false; res(); };
+      u.onstart = () => { started = true; lip.unitsPerSec = 13.5 * u.rate; lipStartLine(text); speaking = true; setStatus('Falando…', 'speaking'); };
+      u.onboundary = ev => { if (typeof ev.charIndex !== 'number') return;
+        const fr = tl.frames[Math.min(ev.charIndex, tl.frames.length-1)]; lip.posMs = fr.t / lip.unitsPerSec * 1000; lip.posAt = performance.now(); };
+      u.onend = finish;
+      u.onerror = ev => {
+        // chosen voice not usable on this device: try again with the default Portuguese voice
+        if (useVoice && !started && ev.error !== 'interrupted' && ev.error !== 'canceled'){ done = true; go(false); return; }
+        finish();
+      };
+      // if nothing starts in 2.5 s, retry once with the default voice
+      setTimeout(() => { if (!started && !done && useVoice){ done = true; try{ synth.cancel(); }catch(e){} setTimeout(() => go(false), 150); } }, 2500);
+      setTimeout(finish, 6000 + text.length * 120 / u.rate);   // safety net
+      try { synth.resume(); } catch(e){}
+      synth.speak(u);
+    };
+    // give iOS time to switch the audio from microphone back to speaker
+    setTimeout(() => go(true), wasBusy ? 250 : 350);
   });
 }
 function stopSpeaking(){ try{ speechSynthesis.cancel(); }catch(e){} speaking = false; }
-function unlockAudio(){ try{ const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); }catch(e){} }
+let audioUnlocked = false;
+function unlockAudio(){ if (audioUnlocked) return; try{ const u = new SpeechSynthesisUtterance('.'); u.volume = 0.01; u.lang = 'pt-BR'; speechSynthesis.speak(u); audioUnlocked = true; }catch(e){} }
 
 // ---------- voice input: continuous conversation ----------
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -517,6 +534,7 @@ canvas.addEventListener('click', e => {
   if (!conv) beginConversation(); else { $('talkBtn').textContent = '⏹ Encerrar conversa'; startListening(); }
 });
 $('form').addEventListener('submit', e => { e.preventDefault(); unlockAudio(); const v = $('inp').value.trim(); $('inp').value = ''; if (v){ stopListening(); stopSpeaking(); handleUser(v); } });
+$('hearBtn').onclick = () => { unlockAudio(); stopListening(); addMsg('sys', IOS ? 'Testando o som… Se não ouvir nada: desligue o modo silencioso do iPhone (chave na lateral, ou botão de Ação / Central de Controle > sino) e aumente o volume.' : 'Testando o som…'); speak('Oi! Se você está me ouvindo, o som está funcionando.'); };
 $('muteBtn').onclick = () => { voiceOn = !voiceOn; $('muteBtn').textContent = voiceOn ? '🔊 Voz' : '🔇 Mudo'; if (!voiceOn) stopSpeaking(); };
 $('newBtn').onclick = () => { history = []; $('msgs').innerHTML = ''; addMsg('sys', 'Nova conversa.'); };
 $('cfgBtn').onclick = () => $('cfg').showModal();

@@ -1,0 +1,556 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Avatar IA">
+<meta name="theme-color" content="#0f1115">
+<title>Avatar IA</title>
+<style>
+  :root{--bg:#0f1115;--panel:#171a21;--panel2:#1e222b;--line:#2a2f3a;--text:#e9ecf1;--muted:#9aa3b2;--accent:#5b8cff;--talk:#7fd1b9;--listen:#ff6b6b}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif}
+  .app{display:flex;flex-direction:column;height:100vh;height:100dvh;max-width:720px;margin:0 auto}
+  .stage{display:flex;flex-direction:column;align-items:center;gap:10px;padding:16px 16px 10px;padding-top:max(16px,env(safe-area-inset-top));
+    background:radial-gradient(120% 80% at 50% 0%,#1b2233 0%,var(--bg) 75%)}
+  .avatar-wrap{position:relative;width:min(240px,52vw);aspect-ratio:1}
+  .ring{position:absolute;inset:-7px;border-radius:50%;border:3px solid transparent;transition:all .25s}
+  .ring.speaking{border-color:var(--talk);box-shadow:0 0 30px rgba(127,209,185,.35)}
+  .ring.thinking{border-color:var(--accent);animation:pulse 1.2s infinite}
+  .ring.listening{border-color:var(--listen);animation:pulse 1s infinite}
+  @keyframes pulse{50%{box-shadow:0 0 0 10px rgba(255,255,255,.06)}}
+  canvas#av{width:100%;height:100%;border-radius:50%;display:block;background:#222}
+  canvas#av.calib{outline:2px dashed #ffd36b;outline-offset:4px;cursor:crosshair}
+  .name{font-size:22px;font-weight:600}
+  .status{font-size:14px;color:var(--muted);min-height:20px;text-align:center}
+  .caption{font-size:15px;color:#ffd9d9;min-height:20px;text-align:center;max-width:90%;font-style:italic}
+  .talk{font:inherit;font-size:17px;font-weight:600;border:0;border-radius:999px;padding:14px 26px;color:#fff;background:var(--accent);cursor:pointer;min-width:220px}
+  .talk.on{background:var(--listen)}
+  .row{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+  .small{font:inherit;font-size:13px;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:7px 11px;cursor:pointer}
+  .msgs{flex:1;overflow:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px;border-top:1px solid var(--line)}
+  .msg{max-width:85%;padding:9px 13px;border-radius:14px;line-height:1.4;font-size:15px;white-space:pre-wrap}
+  .msg.user{align-self:flex-end;background:var(--accent);color:#fff;border-bottom-right-radius:4px}
+  .msg.bot{align-self:flex-start;background:var(--panel2);border:1px solid var(--line);border-bottom-left-radius:4px}
+  .msg.sys{align-self:center;color:var(--muted);font-size:13px;text-align:center}
+  .composer{display:flex;gap:8px;padding:10px;padding-bottom:max(10px,env(safe-area-inset-bottom));border-top:1px solid var(--line);background:var(--panel)}
+  .composer input{flex:1;font:inherit;font-size:16px;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+  .composer button{font:inherit;font-size:15px;border:0;border-radius:12px;padding:0 14px;background:var(--panel2);color:var(--text)}
+  dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:14px;width:min(520px,94vw);max-height:88dvh;padding:16px}
+  dialog::backdrop{background:rgba(0,0,0,.6)}
+  .field{display:flex;flex-direction:column;gap:4px;margin:10px 0;font-size:13px;color:var(--muted)}
+  .field input,.field textarea,.field select{font:inherit;font-size:16px;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px}
+  .field textarea{min-height:90px}
+  .hint{font-size:12px;color:#ffd36b}
+</style>
+</head>
+<body>
+<div class="app">
+  <section class="stage">
+    <div class="avatar-wrap" id="avWrap">
+      <div class="ring" id="ring"></div>
+      <canvas id="av" width="512" height="512"></canvas>
+    </div>
+    <div class="name" id="nameLbl">Avatar</div>
+    <div class="status" id="status">Toque em "Começar conversa" e fale normalmente</div>
+    <div class="caption" id="caption"></div>
+    <button class="talk" id="talkBtn">🎙️ Começar conversa</button>
+    <div class="row">
+      <button class="small" id="muteBtn">🔊 Voz</button>
+      <button class="small" id="newBtn">🗑 Nova conversa</button>
+      <button class="small" id="cfgBtn">⚙️ Ajustes</button>
+    </div>
+  </section>
+  <div class="msgs" id="msgs"></div>
+  <form class="composer" id="form">
+    <input id="inp" placeholder="Ou digite aqui…" autocomplete="off">
+    <button type="submit">Enviar</button>
+  </form>
+</div>
+
+<dialog id="welcome">
+  <b style="font-size:18px">Bem-vindo ao Avatar IA</b>
+  <p style="color:var(--muted);font-size:14px;line-height:1.45">Dois passos rápidos para começar:</p>
+  <div class="field"><b style="color:var(--text)">1. Escolha a foto do avatar</b>
+    <input type="file" id="photoIn2" accept="image/*">
+    <span style="font-size:12px">Depois toque no centro da boca na foto.</span>
+  </div>
+  <div class="field"><b style="color:var(--text)">2. Cole a chave da IA (Google Gemini)</b>
+    <input id="keyIn2" type="password" placeholder="Cole a chave aqui" autocomplete="off">
+    <span style="font-size:12px">Crie em <a href="https://aistudio.google.com/apikey" target="_blank" style="color:#8fb0ff">aistudio.google.com/apikey</a> (entre com sua conta Google &gt; Create API key &gt; copiar). Fica salva só neste iPhone.</span>
+  </div>
+  <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="small" id="welcomeOk">Pronto</button></div>
+</dialog>
+
+<dialog id="cfg">
+  <div style="display:flex;justify-content:space-between;align-items:center"><b>Ajustes</b><button class="small" id="cfgClose">Fechar</button></div>
+  <div class="field">Nome do avatar <input id="nameIn" value="Avatar"></div>
+  <div class="field">Personalidade
+    <textarea id="persona">Você é um avatar simpático e bem-humorado. Converse de forma natural e acolhedora, como numa conversa entre amigos.</textarea>
+  </div>
+  <div class="field">Voz <select id="voiceSel"></select><span class="hint" id="voiceHint"></span></div>
+  <div class="field">Velocidade <input type="range" id="rateIn" min="0.7" max="1.5" step="0.05" value="1"></div>
+  <div class="field">Tom (mais à esquerda = mais grave) <input type="range" id="pitchIn" min="0.5" max="1.5" step="0.05" value="0.9"></div>
+  <div class="field">Pausa para considerar que você terminou de falar
+    <select id="silenceSel"><option value="900">Curta (0,9 s)</option><option value="1400" selected>Média (1,4 s)</option><option value="2200">Longa (2,2 s)</option></select>
+  </div>
+  <div class="field">Trocar foto <input type="file" id="photoIn" accept="image/*"></div>
+  <div class="field">Boca
+    <div class="row" style="justify-content:flex-start"><button class="small" id="calibBtn">🎯 Marcar boca na foto</button><button class="small" id="testBtn">👄 Testar fala</button></div>
+    <label>Largura <input type="range" id="mouthW" min="40" max="200" value="100" style="width:100%"></label>
+  </div>
+  <div class="field">Inteligência artificial
+    <select id="provSel"><option value="gemini">Google Gemini</option><option value="claude">Claude (Anthropic)</option></select>
+  </div>
+  <div class="field">Chave da API <input id="keyIn" type="password" placeholder="Cole sua chave aqui" autocomplete="off">
+    <span class="hint" id="keyHint">Gemini: crie a chave em aistudio.google.com/apikey. A chave fica salva só neste aparelho.</span>
+  </div>
+  <div class="field">Modelo (opcional) <input id="modelIn" placeholder="gemini-flash-latest"></div>
+</dialog>
+
+<script>
+function placeholderPhoto(){
+  const c = document.createElement('canvas'); c.width = c.height = 512; const g = c.getContext('2d');
+  const bg = g.createLinearGradient(0,0,0,512); bg.addColorStop(0,'#c9d3dd'); bg.addColorStop(1,'#9fb0c0'); g.fillStyle = bg; g.fillRect(0,0,512,512);
+  g.fillStyle = '#2d3e55'; g.beginPath(); g.ellipse(256, 560, 210, 170, 0, 0, Math.PI*2); g.fill();
+  g.fillStyle = '#d9a57f'; g.beginPath(); g.ellipse(256, 240, 120, 150, 0, 0, Math.PI*2); g.fill();
+  g.fillStyle = '#2b1d16'; g.beginPath(); g.ellipse(256, 128, 118, 60, 0, Math.PI, 0); g.fill();
+  g.fillStyle = '#2b1d16'; [206,306].forEach(x => { g.beginPath(); g.ellipse(x, 225, 11, 13, 0, 0, Math.PI*2); g.fill(); });
+  g.strokeStyle = '#7a3e33'; g.lineWidth = 9; g.lineCap = 'round'; g.beginPath(); g.moveTo(214, 318); g.quadraticCurveTo(256, 342, 298, 318); g.stroke();
+  return c.toDataURL('image/jpeg', 0.9);
+}
+const DEFAULT_PHOTO = placeholderPhoto();
+const DEFAULT_MOUTH = {x:256, y:326, w:100};
+const $ = id => document.getElementById(id);
+const canvas = $('av'), ctx = canvas.getContext('2d');
+const S = 512;
+let img = new Image();
+let mouth = {...DEFAULT_MOUTH};
+let speaking = false;
+
+// ---------- lip-sync: text -> mouth shapes ----------
+// open: how much the jaw drops (0..1); round: lips pushed forward ("o", "u")
+const VIS = {};
+'aáàâã'.split('').forEach(c => VIS[c] = {o:1.00, r:0.00, d:1.0});
+'eéê'.split('').forEach(c => VIS[c] = {o:0.62, r:0.00, d:0.9});
+'oóôõ'.split('').forEach(c => VIS[c] = {o:0.72, r:0.65, d:1.0});
+'iíy'.split('').forEach(c => VIS[c] = {o:0.38, r:0.00, d:0.8});
+'uú'.split('').forEach(c => VIS[c] = {o:0.32, r:0.95, d:0.9});
+'mbp'.split('').forEach(c => VIS[c] = {o:0.00, r:0.10, d:0.7});
+'fv'.split('').forEach(c => VIS[c] = {o:0.12, r:0.00, d:0.7});
+'lndtszrcçgjkqxh'.split('').forEach(c => VIS[c] = {o:0.22, r:0.05, d:0.55});
+'w'.split('').forEach(c => VIS[c] = {o:0.25, r:0.8, d:0.6});
+const PAUSE = {o:0.0, r:0.0, d:0.8};
+const STOP  = {o:0.0, r:0.0, d:3.5};   // . , ! ? ;
+
+// Build a timeline (in "units") for a text; each char has a relative duration
+function timeline(text){
+  const out = []; let t = 0;
+  const s = text.toLowerCase();
+  for (let i = 0; i < s.length; i++){
+    const ch = s[i];
+    let v = VIS[ch];
+    if (!v) v = /[.,!?;:…]/.test(ch) ? STOP : PAUSE;
+    // double consonants / silent h: shorter
+    out.push({t, ...v}); t += v.d;
+  }
+  out.push({t, ...PAUSE});
+  return {frames: out, total: t};
+}
+
+const lip = {
+  tl: null,           // current timeline
+  startedAt: 0,       // performance.now() when current line started
+  posMs: null,        // ms reported by tts for current line
+  posAt: 0,
+  unitsPerSec: 13.5,  // adaptive speaking speed
+  open: 0, round: 0,  // smoothed outputs
+};
+
+function lipStartLine(text){
+  lip.tl = timeline(text);
+  lip.startedAt = performance.now();
+  lip.posMs = null;
+}
+function lipLineEnded(){
+  // learn actual speed from how long the line took
+  if (!lip.tl) return;
+  const dur = (performance.now() - lip.startedAt) / 1000;
+  if (dur > 0.6 && lip.tl.total > 8){
+    const ups = lip.tl.total / dur;
+    if (ups > 6 && ups < 30) lip.unitsPerSec = lip.unitsPerSec*0.6 + ups*0.4;
+  }
+}
+function lipTarget(now){
+  if (!speaking || !lip.tl) return {o:0, r:0};
+  const elapsedMs = lip.posMs != null ? lip.posMs + (now - lip.posAt) : (now - lip.startedAt);
+  const u = elapsedMs/1000 * lip.unitsPerSec;
+  const f = lip.tl.frames;
+  if (u >= lip.tl.total) return {o: 0.15 + 0.1*Math.sin(now/90), r:0}; // running long: soft movement
+  // find frame and interpolate toward the next one (coarticulation)
+  let lo = 0, hi = f.length-1;
+  while (lo < hi){ const mid = (lo+hi+1)>>1; if (f[mid].t <= u) lo = mid; else hi = mid-1; }
+  const a = f[lo], b = f[Math.min(lo+1, f.length-1)];
+  const span = Math.max(0.001, b.t - a.t);
+  const k = Math.min(1, (u - a.t)/span);
+  const e = k*k*(3-2*k);
+  return {o: a.o + (b.o-a.o)*e*0.6, r: a.r + (b.r-a.r)*e*0.6};
+}
+
+// ---------- avatar rendering (mesh warp) ----------
+const CELL_W = 5, CELL_H = 3;
+function smooth01(t){ t = Math.max(0, Math.min(1, t)); return t*t*(3-2*t); }
+
+function warpRegion(open, round){
+  const w = mouth.w, mx = mouth.x, my = mouth.y;
+  const D  = open * w * 0.17;          // lower lip / jaw drop
+  const U  = open * w * 0.035;         // upper lip lift
+  const R  = round;                    // rounding
+  if (D < 0.25 && R < 0.02) return;
+
+  const halfMouth = w * 0.46 * (1 - 0.22*R);
+
+  // 1) mouth interior (dark cavity + hint of tongue), drawn under the warped lips
+  const lowY = x => {
+    const t = Math.abs(x - mx) / halfMouth;
+    return my + D * Math.max(0, 1 - t*t) ;
+  };
+  const upY = x => {
+    const t = Math.abs(x - mx) / halfMouth;
+    return my - U * Math.max(0, 1 - t*t);
+  };
+  if (D > 0.25){
+    ctx.save();
+    ctx.beginPath();
+    const steps = 24;
+    for (let i = 0; i <= steps; i++){ const x = mx - halfMouth + 2*halfMouth*i/steps; i ? ctx.lineTo(x, upY(x)) : ctx.moveTo(x, upY(x)); }
+    for (let i = steps; i >= 0; i--){ const x = mx - halfMouth + 2*halfMouth*i/steps; ctx.lineTo(x, lowY(x) + 1.5); }
+    ctx.closePath();
+    const g = ctx.createLinearGradient(0, my, 0, my + D + 2);
+    g.addColorStop(0, '#1a0a0a'); g.addColorStop(0.55, '#2b1010'); g.addColorStop(1, '#5a2525');
+    ctx.fillStyle = g; ctx.fill();
+    ctx.restore();
+  }
+
+  // 2) warp: displace cells of the original photo with a smooth field
+  const top = my - w*0.32, bottom = my + w*1.55;
+  const left = mx - w*1.0, right = mx + w*1.0;
+  const lipBand = w*0.30;           // lower lip moves fully within this band, then decays to chin
+  for (let y = top; y < bottom; y += CELL_H){
+    const cy = y + CELL_H/2;
+    const below = cy >= my;
+    let gy, amp;
+    if (below){
+      const dy = cy - my;
+      // full movement on the lip, ~65% on the chin, fading out at the bottom
+      gy = dy < lipBand ? 1 : (1 - 0.35*smooth01((dy - lipBand)/(w*0.5))) * (1 - smooth01((dy - w*0.85)/(w*0.7)));
+      amp = D;
+    } else {
+      gy = 1 - smooth01((my - cy)/(w*0.32));
+      amp = -U;
+    }
+    if (gy <= 0.001) continue;
+    // horizontal extent widens toward the chin (whole jaw moves)
+    const spread = below ? (w*0.62 + (cy - my)*0.55) : w*0.55;
+    for (let x = left; x < right; x += CELL_W){
+      const cx = x + CELL_W/2;
+      const t = Math.abs(cx - mx) / spread;
+      if (t >= 1) continue;
+      const gx = 0.5*(1 + Math.cos(Math.PI*t));
+      const dyv = amp * gx * gy;
+      // rounding: pull lips toward the center near the mouth line
+      const near = 1 - smooth01(Math.abs(cy - my)/(w*0.35));
+      const dxv = -(cx - mx) * 0.16 * R * near * gx;
+      if (Math.abs(dyv) < 0.15 && Math.abs(dxv) < 0.15) continue;
+      // keep the dark cavity visible: cells just below the line must not cover it
+      ctx.drawImage(img, x, y, CELL_W, CELL_H, x + dxv, y + dyv, CELL_W + 0.6, CELL_H + 0.6);
+    }
+  }
+}
+
+let lastT = 0, blinkAt = 0;
+function draw(t){
+  const dt = Math.min(50, t - lastT || 16); lastT = t;
+  const tg = lipTarget(t);
+  // asymmetric smoothing: open fast, close a bit slower (more natural)
+  const kOpen = 1 - Math.pow(0.001, dt/1000 * (tg.o > lip.open ? 9 : 6));
+  lip.open  += (tg.o - lip.open) * kOpen;
+  lip.round += (tg.r - lip.round) * (1 - Math.pow(0.001, dt/1000*5));
+  if (!speaking){ lip.open *= 0.85; lip.round *= 0.85; }
+
+  ctx.clearRect(0,0,S,S);
+  const sway = speaking ? Math.sin(t/650)*0.008 + lip.open*0.004 : Math.sin(t/1700)*0.004;
+  const nod  = speaking ? Math.sin(t/480)*1.2 : 0;
+  const breath = 1 + Math.sin(t/1100)*0.005;
+  ctx.save();
+  ctx.translate(S/2, S*0.62); ctx.rotate(sway); ctx.scale(breath, breath); ctx.translate(-S/2, -S*0.62 + nod*0.3);
+  if (img.complete && img.naturalWidth){
+    ctx.drawImage(img, 0, 0, S, S);
+    warpRegion(lip.open, lip.round);
+  }
+  ctx.restore();
+  requestAnimationFrame(draw);
+}
+
+function setPhoto(src, m){
+  const n = new Image();
+  n.onload = () => {
+    const c = document.createElement('canvas'); c.width = S; c.height = S;
+    const s = Math.min(n.naturalWidth, n.naturalHeight);
+    c.getContext('2d').drawImage(n, (n.naturalWidth-s)/2, (n.naturalHeight-s)/2, s, s, 0, 0, S, S);
+    img = new Image();
+    img.onload = () => { mouth = m ? {...m} : mouth; $('mouthW').value = mouth.w; };
+    img.src = c.toDataURL('image/jpeg', 0.9);
+  };
+  n.src = src;
+}
+
+
+
+// ---------- utilities ----------
+function store(k,v){ try{localStorage.setItem(k, JSON.stringify(v))}catch(e){} }
+function load(k){ try{const v=localStorage.getItem(k); return v?JSON.parse(v):null}catch(e){return null} }
+function setStatus(t, mode){ $('status').textContent = t; $('ring').className = 'ring' + (mode ? ' ' + mode : ''); }
+function addMsg(role, text){ const el = document.createElement('div'); el.className = 'msg ' + role; el.textContent = text; $('msgs').appendChild(el); $('msgs').scrollTop = 1e9; return el; }
+function personaName(){ return $('nameIn').value.trim() || 'Avatar'; }
+// ---------- AI (direto do navegador, com a chave do usuário) ----------
+let history = [];
+function sysPrompt(){
+  const name = personaName();
+  return $('persona').value.trim() + '\n\nRegras: você está numa conversa FALADA. Responda só com a fala de ' + name +
+    ', em português do Brasil, de forma natural e breve (1 a 3 frases). Sem markdown, sem emojis, sem listas, sem prefixo de nome.';
+}
+async function askAI(){
+  const prov = $('provSel').value, key = $('keyIn').value.trim();
+  if (!key) throw new Error('Falta a chave da API. Toque em ⚙️ Ajustes e cole a chave.');
+  const hist = history.slice(-20);
+  if (prov === 'claude'){
+    const r = await fetch('https://api.anthropic.com/v1/messages', {method:'POST',
+      headers:{'content-type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},
+      body: JSON.stringify({model: $('modelIn').value.trim() || 'claude-haiku-5-5', max_tokens: 400, system: sysPrompt(),
+        messages: hist.map(m => ({role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content}))})});
+    const d = await r.json();
+    if (!r.ok) throw new Error('Claude: ' + (d.error && d.error.message || r.status));
+    return (d.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
+  }
+  const model = $('modelIn').value.trim() || 'gemini-flash-latest';
+  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(key), {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({systemInstruction:{parts:[{text: sysPrompt()}]},
+      contents: hist.map(m => ({role: m.role === 'assistant' ? 'model' : 'user', parts:[{text: m.content}]})),
+      generationConfig:{maxOutputTokens: 1024}})});
+  const d = await r.json();
+  if (!r.ok) throw new Error('Gemini: ' + (d.error && d.error.message || r.status));
+  const parts = (((d.candidates || [])[0] || {}).content || {}).parts || [];
+  return parts.filter(p => p.text && !p.thought).map(p => p.text).join('').trim() || 'Desculpe, não consegui responder agora.';
+}
+
+// ---------- voice output (system voices) ----------
+const MALE = /(daniel|antonio|antônio|felipe|donato|fabio|fábio|julio|júlio|humberto|nicolau|valerio|valério|duarte|ricardo|thiago|tiago|paulo|luciano|reed|eddy|rocko|grandpa|male|masculin)/i;
+let voices = [], voiceOn = true;
+function loadVoices(){
+  voices = speechSynthesis.getVoices();
+  const sel = $('voiceSel'); const keep = sel.value || (load('avatar_cfg')||{}).voice;
+  sel.innerHTML = '';
+  const pt = voices.filter(v => /^pt/i.test(v.lang));
+  const male = pt.filter(v => MALE.test(v.name)), other = pt.filter(v => !MALE.test(v.name));
+  const add = (label, list) => { if (!list.length) return; const g = document.createElement('optgroup'); g.label = label;
+    list.forEach(v => { const o = document.createElement('option'); o.value = v.name; o.textContent = v.name.replace(/^Microsoft\s+/,'').replace(/\s*-\s*Portuguese.*$/i,'') + ' (' + v.lang + ')'; g.appendChild(o); }); sel.appendChild(g); };
+  add('Masculinas', male); add('Outras em português', other);
+  add('Masculinas de outros idiomas (sotaque)', voices.filter(v => !/^pt/i.test(v.lang) && MALE.test(v.name)));
+  if (keep && voices.some(v => v.name === keep)) sel.value = keep;
+  else if (male[0]) sel.value = male[0].name;
+  $('voiceHint').textContent = male.length ? '' :
+    'Nenhuma voz masculina em português neste aparelho. iPhone: Ajustes > Acessibilidade > Conteúdo Falado > Vozes > Português (Brasil). Windows: Configurações > Hora e idioma > Fala > Adicionar vozes.';
+}
+if ('speechSynthesis' in window){ loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; setTimeout(loadVoices, 800); }
+
+function speak(text){
+  return new Promise(res => {
+    if (!voiceOn || !('speechSynthesis' in window) || !text) return res();
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    const v = voices.find(v => v.name === $('voiceSel').value) || voices.find(v => /^pt/i.test(v.lang));
+    if (v){ u.voice = v; u.lang = v.lang; } else u.lang = 'pt-BR';
+    u.rate = +$('rateIn').value; u.pitch = +$('pitchIn').value;
+    const tl = timeline(text);
+    let done = false; const finish = () => { if (done) return; done = true; speaking = false; res(); };
+    u.onstart = () => { lip.unitsPerSec = 13.5 * u.rate; lipStartLine(text); speaking = true; setStatus('Falando…', 'speaking'); };
+    u.onboundary = ev => { if (typeof ev.charIndex !== 'number') return;
+      const fr = tl.frames[Math.min(ev.charIndex, tl.frames.length-1)]; lip.posMs = fr.t / lip.unitsPerSec * 1000; lip.posAt = performance.now(); };
+    u.onend = u.onerror = finish;
+    // safety net (some iOS versions never fire onend)
+    setTimeout(finish, 4000 + text.length * 120 / u.rate);
+    speechSynthesis.speak(u);
+  });
+}
+function stopSpeaking(){ try{ speechSynthesis.cancel(); }catch(e){} speaking = false; }
+function unlockAudio(){ try{ const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); }catch(e){} }
+
+// ---------- voice input: continuous conversation ----------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+let conv = false, rec = null, listening = false, busy = false, heard = '', silenceTimer = null, restartFails = 0;
+
+function startListening(){
+  if (!conv || busy || speaking || listening) return;
+  if (!SR){ addMsg('sys', 'Este navegador não tem reconhecimento de voz. Use o Safari no iPhone ou o Chrome/Edge no computador.'); endConversation(); return; }
+  heard = ''; $('caption').textContent = '';
+  rec = new SR(); rec.lang = 'pt-BR'; rec.interimResults = true; rec.continuous = !IOS; rec.maxAlternatives = 1;
+  rec.onstart = () => { listening = true; restartFails = 0; setStatus('Ouvindo… pode falar', 'listening'); };
+  rec.onresult = ev => {
+    let finalTxt = '', interim = '';
+    for (let i = 0; i < ev.results.length; i++){
+      const r = ev.results[i]; (r.isFinal ? (finalTxt += r[0].transcript + ' ') : (interim += r[0].transcript));
+    }
+    heard = (finalTxt + interim).trim();
+    $('caption').textContent = heard;
+    clearTimeout(silenceTimer);
+    silenceTimer = setTimeout(commit, +$('silenceSel').value);
+  };
+  rec.onerror = ev => {
+    if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed'){
+      addMsg('sys', 'O microfone foi bloqueado (' + ev.error + '). No iPhone: Ajustes > Safari > Microfone > Permitir, e confira se a Siri/Ditado está ativado (Ajustes > Geral > Teclado > Ativar Ditado). No computador: clique no cadeado da barra de endereço e permita o microfone.');
+      endConversation();
+    }
+  };
+  rec.onend = () => {
+    listening = false;
+    if (heard && !busy){ commit(); return; }
+    if (conv && !busy && !speaking){
+      // keep listening (browsers stop after a while of silence)
+      setTimeout(() => { try { startListening(); } catch(e){ askTap(); } }, 250);
+    }
+  };
+  try { rec.start(); }
+  catch(e){ if (++restartFails > 2) askTap(); }
+}
+function askTap(){
+  setStatus('Toque no avatar para falar', '');
+  $('talkBtn').textContent = '🎙️ Toque para falar';
+}
+function stopListening(){ clearTimeout(silenceTimer); if (rec){ try{ rec.onend = null; rec.abort(); }catch(e){} } listening = false; }
+
+function commit(){
+  clearTimeout(silenceTimer);
+  const text = heard.trim(); heard = '';
+  stopListening();
+  $('caption').textContent = '';
+  if (text) handleUser(text); else startListening();
+}
+
+async function handleUser(text){
+  if (busy) return;
+  busy = true;
+  addMsg('user', text);
+  history.push({role:'user', content:text});
+  setStatus('Pensando…', 'thinking');
+  try {
+    const answer = String(await askAI() || '').trim();
+    history.push({role:'assistant', content:answer});
+    if (history.length > 30) history = history.slice(-30);
+    addMsg('bot', answer);
+    busy = false;
+    await speak(answer);
+  } catch(e){
+    history.pop(); busy = false;
+    addMsg('sys', 'Erro ao falar com a IA: ' + (e && e.message || e));
+  }
+  setStatus(conv ? 'Ouvindo…' : 'Pronto', conv ? 'listening' : '');
+  if (conv) startListening();
+}
+
+function beginConversation(){
+  unlockAudio();
+  conv = true;
+  $('talkBtn').textContent = '⏹ Encerrar conversa'; $('talkBtn').classList.add('on');
+  if (!history.length) addMsg('sys', 'Conversa iniciada. Fale normalmente; quando você fizer uma pausa, o avatar responde e volta a ouvir.');
+  startListening();
+}
+function endConversation(){
+  conv = false; stopListening(); stopSpeaking();
+  $('talkBtn').textContent = '🎙️ Começar conversa'; $('talkBtn').classList.remove('on');
+  $('caption').textContent = ''; setStatus('Conversa encerrada. Toque para começar de novo.', '');
+}
+
+// ---------- events ----------
+$('talkBtn').onclick = () => {
+  if (conv && $('talkBtn').textContent.includes('Encerrar')) return endConversation();
+  if (conv){ $('talkBtn').textContent = '⏹ Encerrar conversa'; startListening(); return; }
+  beginConversation();
+};
+// tap the avatar: interrupt the speech and talk (or mark the mouth when calibrating)
+let calibrating = false;
+canvas.addEventListener('click', e => {
+  if (calibrating){
+    const r = canvas.getBoundingClientRect();
+    mouth.x = (e.clientX - r.left) / r.width * S; mouth.y = (e.clientY - r.top) / r.height * S;
+    calibrating = false; canvas.classList.remove('calib'); saveCfg();
+    lipStartLine('olá, tudo bem?'); speaking = true; setTimeout(() => speaking = false, 1300);
+    return;
+  }
+  unlockAudio();
+  if (speaking){ stopSpeaking(); }
+  if (!conv) beginConversation(); else { $('talkBtn').textContent = '⏹ Encerrar conversa'; startListening(); }
+});
+$('form').addEventListener('submit', e => { e.preventDefault(); unlockAudio(); const v = $('inp').value.trim(); $('inp').value = ''; if (v){ stopListening(); stopSpeaking(); handleUser(v); } });
+$('muteBtn').onclick = () => { voiceOn = !voiceOn; $('muteBtn').textContent = voiceOn ? '🔊 Voz' : '🔇 Mudo'; if (!voiceOn) stopSpeaking(); };
+$('newBtn').onclick = () => { history = []; $('msgs').innerHTML = ''; addMsg('sys', 'Nova conversa.'); };
+$('cfgBtn').onclick = () => $('cfg').showModal();
+$('cfgClose').onclick = () => { $('cfg').close(); saveCfg(); };
+['nameIn','persona','voiceSel','rateIn','pitchIn','silenceSel','provSel','keyIn','modelIn'].forEach(id => $(id).addEventListener('change', saveCfg));
+$('nameIn').addEventListener('input', () => $('nameLbl').textContent = personaName());
+$('testBtn').onclick = () => { unlockAudio(); speak('Oi! Eu sou ' + personaName() + '. Vamos conversar?'); };
+$('calibBtn').onclick = () => { $('cfg').close(); calibrating = true; canvas.classList.add('calib'); setStatus('Toque no centro da boca na foto', ''); };
+$('mouthW').oninput = e => { mouth.w = +e.target.value; saveCfg(); };
+$('photoIn').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  const fr = new FileReader();
+  pickPhoto(f, () => { $('cfg').close(); calibrating = true; canvas.classList.add('calib'); setStatus('Foto trocada! Toque no centro da boca.', ''); });
+};
+function saveCfg(){
+  store('avatar_cfg', {name:$('nameIn').value, persona:$('persona').value, voice:$('voiceSel').value, rate:$('rateIn').value,
+    pitch:$('pitchIn').value, silence:$('silenceSel').value, prov:$('provSel').value, key:$('keyIn').value, model:$('modelIn').value, mouth});
+}
+
+function updateProvHint(){
+  const g = $('provSel').value === 'gemini';
+  $('keyHint').textContent = g ? 'Gemini: crie a chave em aistudio.google.com/apikey. A chave fica salva só neste aparelho.'
+                               : 'Claude: crie a chave em console.anthropic.com (cobrança por uso). A chave fica salva só neste aparelho.';
+  $('modelIn').placeholder = g ? 'gemini-flash-latest' : 'claude-haiku-5-5';
+}
+$('provSel').addEventListener('change', updateProvHint);
+function pickPhoto(f, after){
+  const fr = new FileReader();
+  fr.onload = () => { setPhoto(fr.result, {x:S/2, y:S*0.62, w:100}); setTimeout(() => { store('avatar_photo', img.src); saveCfg(); }, 400); after && after(); };
+  fr.readAsDataURL(f);
+}
+let needCalib = false;
+$('photoIn2').onchange = e => { const f = e.target.files[0]; if (f) pickPhoto(f, () => needCalib = true); };
+$('welcomeOk').onclick = () => {
+  const k = $('keyIn2').value.trim(); if (k){ $('keyIn').value = k; $('provSel').value = 'gemini'; updateProvHint(); }
+  saveCfg(); $('welcome').close();
+  if (needCalib){ calibrating = true; canvas.classList.add('calib'); setStatus('Toque no centro da boca na foto', ''); }
+};
+
+// ---------- init ----------
+(function init(){
+  const c = load('avatar_cfg') || {};
+  if (c.name){ $('nameIn').value = c.name; $('nameLbl').textContent = c.name; }
+  if (c.persona) $('persona').value = c.persona;
+  if (c.rate) $('rateIn').value = c.rate;
+  if (c.pitch) $('pitchIn').value = c.pitch;
+  if (c.silence) $('silenceSel').value = c.silence;
+  if (c.prov) $('provSel').value = c.prov;
+  if (c.key) $('keyIn').value = c.key;
+  if (c.model) $('modelIn').value = c.model;
+  updateProvHint();
+  setPhoto(load('avatar_photo') || DEFAULT_PHOTO, c.mouth || DEFAULT_MOUTH);
+  requestAnimationFrame(draw);
+  if (!c.key || !load('avatar_photo')) setTimeout(() => $('welcome').showModal(), 300);
+  if (!SR) addMsg('sys', 'Aviso: este navegador não oferece reconhecimento de voz. No iPhone use o Safari; no computador, Chrome ou Edge.');
+})();
+</script>
+</body>
+</html>

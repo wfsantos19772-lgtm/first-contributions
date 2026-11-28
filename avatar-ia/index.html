@@ -93,6 +93,9 @@
   <div class="field">Voz <select id="voiceSel"></select><span class="hint" id="voiceHint"></span></div>
   <div class="field">Velocidade <input type="range" id="rateIn" min="0.7" max="1.5" step="0.05" value="1"></div>
   <div class="field">Tom (mais à esquerda = mais grave) <input type="range" id="pitchIn" min="0.5" max="1.5" step="0.05" value="0.9"></div>
+  <div class="field">Como ouvir você
+    <select id="listenSel"><option value="audio">Gravação + Gemini (recomendado no iPhone)</option><option value="browser">Reconhecimento de voz do navegador</option></select>
+  </div>
   <div class="field">Pausa para considerar que você terminou de falar
     <select id="silenceSel"><option value="900">Curta (0,9 s)</option><option value="1400" selected>Média (1,4 s)</option><option value="2200">Longa (2,2 s)</option></select>
   </div>
@@ -322,10 +325,11 @@ function sysPrompt(){
   return $('persona').value.trim() + '\n\nRegras: você está numa conversa FALADA. Responda só com a fala de ' + name +
     ', em português do Brasil, de forma natural e breve (1 a 3 frases). Sem markdown, sem emojis, sem listas, sem prefixo de nome.';
 }
-async function askAI(){
+async function askAI(audioB64){
   const prov = $('provSel').value, key = $('keyIn').value.trim();
   if (!key) throw new Error('Falta a chave da API. Toque em ⚙️ Ajustes e cole a chave.');
   const hist = history.slice(-20);
+  if (prov === 'claude' && audioB64) throw new Error('A escuta por gravação só funciona com o Gemini. Em ⚙️ Ajustes, troque a IA para Gemini ou o modo de escuta para "Reconhecimento do navegador".');
   if (prov === 'claude'){
     const r = await fetch('https://api.anthropic.com/v1/messages', {method:'POST',
       headers:{'content-type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},
@@ -338,9 +342,14 @@ async function askAI(){
   const chosen = $('modelIn').value.trim();
   // fallback chain: if one model is busy/unavailable, try the next
   const models = [...new Set([chosen || 'gemini-flash-latest', 'gemini-flash-lite-latest', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.1-flash-lite'])];
-  const body = JSON.stringify({systemInstruction:{parts:[{text: sysPrompt()}]},
-    contents: hist.map(m => ({role: m.role === 'assistant' ? 'model' : 'user', parts:[{text: m.content}]})),
-    generationConfig:{maxOutputTokens: 1024}});
+  const contents = hist.map(m => ({role: m.role === 'assistant' ? 'model' : 'user', parts:[{text: m.content}]}));
+  let sys = sysPrompt(), gen = {maxOutputTokens: 1024};
+  if (audioB64){
+    contents.push({role:'user', parts:[{inlineData:{mimeType:'audio/wav', data: audioB64}}]});
+    sys += '\n\nO último turno do usuário é um ÁUDIO em português. Responda SOMENTE com JSON no formato {"ouvi": "transcrição fiel do que o usuário disse (string vazia se não houver fala clara, só ruído)", "resposta": "sua fala para o usuário"}.';
+    gen.responseMimeType = 'application/json';
+  }
+  const body = JSON.stringify({systemInstruction:{parts:[{text: sys}]}, contents, generationConfig: gen});
   let lastErr = '';
   for (let i = 0; i < models.length; i++){
     for (let attempt = 0; attempt < 2; attempt++){
@@ -353,7 +362,7 @@ async function askAI(){
       if (r.ok){
         const parts = (((d.candidates || [])[0] || {}).content || {}).parts || [];
         const txt = parts.filter(p => p.text && !p.thought).map(p => p.text).join('').trim();
-        if (txt) return txt;
+        if (txt) return audioB64 ? parseAudioReply(txt) : txt;
         lastErr = 'resposta vazia'; break;
       }
       lastErr = (d && d.error && d.error.message) || ('erro ' + r.status);
@@ -367,6 +376,14 @@ async function askAI(){
     if (i < models.length - 1) setStatus('Trocando para outro modelo…', 'thinking');
   }
   throw new Error('Gemini: todos os modelos estão ocupados agora (' + lastErr + '). Tente de novo em alguns minutos.');
+}
+
+function parseAudioReply(txt){
+  try { const j = JSON.parse(txt.replace(/^```(json)?|```$/g,'').trim()); return {ouvi: String(j.ouvi || '').trim(), resposta: String(j.resposta || '').trim()}; }
+  catch(e){
+    const o = /"ouvi"\s*:\s*"([^"]*)"/.exec(txt), r = /"resposta"\s*:\s*"([^"]*)"/.exec(txt);
+    return {ouvi: o ? o[1] : '', resposta: r ? r[1] : txt};
+  }
 }
 
 // ---------- voice output (system voices) ----------
@@ -427,12 +444,119 @@ function stopSpeaking(){ try{ speechSynthesis.cancel(); }catch(e){} speaking = f
 let audioUnlocked = false;
 function unlockAudio(){ if (audioUnlocked) return; try{ const u = new SpeechSynthesisUtterance('.'); u.volume = 0.01; u.lang = 'pt-BR'; speechSynthesis.speak(u); audioUnlocked = true; }catch(e){} }
 
-// ---------- voice input: continuous conversation ----------
+
+// ---------- escuta por gravação (microfone direto + Gemini entende o áudio) ----------
+let ac = null, micStream = null, micProc = null, micSrc = null;
+const vad = {armed:false, recording:false, chunks:[], pre:[], noise:0.01, lastVoice:0, start:0, voiced:0};
+function listenMode(){ return $('listenSel').value === 'browser' || $('provSel').value !== 'gemini' || !(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) ? 'browser' : 'audio'; }
+function ensureAudioCtx(){ // must run inside a tap
+  if (!ac){ const AC = window.AudioContext || window.webkitAudioContext; if (AC) ac = new AC(); }
+  if (ac && ac.state !== 'running') ac.resume().catch(()=>{});
+}
+async function ensureMic(){
+  if (micStream && micStream.active) return;
+  micStream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
+  ensureAudioCtx();
+  micSrc = ac.createMediaStreamSource(micStream);
+  micProc = ac.createScriptProcessor(4096, 1, 1);
+  const mute = ac.createGain(); mute.gain.value = 0;
+  micSrc.connect(micProc); micProc.connect(mute); mute.connect(ac.destination);
+  micProc.onaudioprocess = onMicAudio;
+}
+function releaseMic(){
+  vad.armed = false; vad.recording = false;
+  try { micProc && micProc.disconnect(); micSrc && micSrc.disconnect(); } catch(e){}
+  if (micStream) micStream.getTracks().forEach(t => t.stop());
+  micStream = null; micProc = null; micSrc = null;
+}
+function onMicAudio(e){
+  if (!vad.armed) return;
+  const d = e.inputBuffer.getChannelData(0);
+  let sum = 0; for (let i = 0; i < d.length; i += 4) sum += d[i]*d[i];
+  const rms = Math.sqrt(sum / (d.length/4));
+  const now = performance.now();
+  if (!vad.recording) vad.noise = vad.noise*0.92 + rms*0.08;
+  const thr = Math.max(0.012, vad.noise * 2.6);
+  if (rms > thr){
+    if (!vad.recording){ vad.recording = true; vad.chunks = vad.pre.slice(); vad.start = now; vad.voiced = 0; $('caption').textContent = '🎙️ ouvindo você…'; }
+    vad.lastVoice = now; vad.voiced++;
+  }
+  if (vad.recording){
+    vad.chunks.push(new Float32Array(d));
+    if (now - vad.lastVoice > +$('silenceSel').value || now - vad.start > 30000) finishRecording();
+  } else {
+    vad.pre.push(new Float32Array(d)); if (vad.pre.length > 5) vad.pre.shift();
+  }
+}
+function finishRecording(){
+  vad.armed = false; vad.recording = false;
+  const chunks = vad.chunks; vad.chunks = []; vad.pre = [];
+  $('caption').textContent = '';
+  if (vad.voiced < 3){ armMic(); return; }              // too short: just noise
+  const wav = encodeWav(chunks, ac.sampleRate);
+  const fr = new FileReader();
+  fr.onload = () => handleAudio(String(fr.result).split(',')[1]);
+  fr.readAsDataURL(wav);
+}
+function encodeWav(chunks, inRate){
+  const outRate = 16000, ratio = inRate / outRate;
+  let len = 0; chunks.forEach(c => len += c.length);
+  const all = new Float32Array(len); let o = 0; chunks.forEach(c => { all.set(c, o); o += c.length; });
+  const n = Math.floor(len / ratio), pcm = new Int16Array(n);
+  for (let i = 0; i < n; i++){
+    const a = Math.floor(i*ratio), b = Math.min(len, Math.floor((i+1)*ratio)); let acc = 0;
+    for (let j = a; j < b; j++) acc += all[j];
+    const v = Math.max(-1, Math.min(1, acc / Math.max(1, b-a))); pcm[i] = v < 0 ? v*0x8000 : v*0x7fff;
+  }
+  const buf = new ArrayBuffer(44 + pcm.length*2), dv = new DataView(buf);
+  const w = (off, str) => { for (let i = 0; i < str.length; i++) dv.setUint8(off+i, str.charCodeAt(i)); };
+  w(0,'RIFF'); dv.setUint32(4, 36 + pcm.length*2, true); w(8,'WAVE'); w(12,'fmt ');
+  dv.setUint32(16,16,true); dv.setUint16(20,1,true); dv.setUint16(22,1,true); dv.setUint32(24,outRate,true);
+  dv.setUint32(28,outRate*2,true); dv.setUint16(32,2,true); dv.setUint16(34,16,true); w(36,'data'); dv.setUint32(40,pcm.length*2,true);
+  new Int16Array(buf, 44).set(pcm);
+  return new Blob([buf], {type:'audio/wav'});
+}
+async function armMic(){
+  if (!conv || busy || speaking) return;
+  try { await ensureMic(); }
+  catch(e){
+    const n = e && e.name;
+    addMsg('sys', n === 'NotAllowedError'
+      ? 'O iPhone não liberou o microfone para esta página. No Safari: toque em "aA" na barra de endereço > Ajustes do Site > Microfone > Permitir. Confira também Ajustes > Apps > Safari > Microfone. Depois feche a aba, abra o link de novo e toque em Começar conversa.'
+      : 'Não consegui abrir o microfone (' + (n || e) + ').');
+    endConversation(); return;
+  }
+  vad.pre = []; vad.chunks = []; vad.recording = false; vad.voiced = 0;
+  setTimeout(() => { if (conv && !busy && !speaking){ vad.armed = true; setStatus('Ouvindo… pode falar', 'listening'); } }, 300);
+}
+async function handleAudio(b64){
+  if (busy) return;
+  busy = true;
+  const el = addMsg('user', '🎙️ …');
+  setStatus('Entendendo…', 'thinking');
+  try {
+    const r = await askAI(b64);
+    if (!r.ouvi){ el.remove(); busy = false; setStatus('Não entendi, pode repetir?', 'listening'); armMic(); return; }
+    el.textContent = r.ouvi;
+    history.push({role:'user', content:r.ouvi}, {role:'assistant', content:r.resposta});
+    if (history.length > 30) history = history.slice(-30);
+    addMsg('bot', r.resposta);
+    busy = false;
+    await speak(r.resposta);
+  } catch(e){
+    el.remove(); busy = false;
+    addMsg('sys', 'Erro ao falar com a IA: ' + (e && e.message || e));
+  }
+  if (conv) armMic(); else setStatus('Pronto', '');
+}
+
+// ---------- voice input: browser speech recognition ----------
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 let conv = false, rec = null, listening = false, busy = false, heard = '', silenceTimer = null, restartFails = 0;
 
 function startListening(){
+  if (listenMode() === 'audio') return armMic();
   if (!conv || busy || speaking || listening) return;
   if (!SR){ addMsg('sys', 'Este navegador não tem reconhecimento de voz. Use o Safari no iPhone ou o Chrome/Edge no computador.'); endConversation(); return; }
   heard = ''; $('caption').textContent = '';
@@ -469,7 +593,7 @@ function askTap(){
   setStatus('Toque no avatar para falar', '');
   $('talkBtn').textContent = '🎙️ Toque para falar';
 }
-function stopListening(){ clearTimeout(silenceTimer); if (rec){ try{ rec.onend = null; rec.abort(); }catch(e){} } listening = false; }
+function stopListening(){ vad.armed = false; vad.recording = false; clearTimeout(silenceTimer); if (rec){ try{ rec.onend = null; rec.abort(); }catch(e){} } listening = false; }
 
 function commit(){
   clearTimeout(silenceTimer);
@@ -501,14 +625,14 @@ async function handleUser(text){
 }
 
 function beginConversation(){
-  unlockAudio();
+  unlockAudio(); ensureAudioCtx();
   conv = true;
   $('talkBtn').textContent = '⏹ Encerrar conversa'; $('talkBtn').classList.add('on');
   if (!history.length) addMsg('sys', 'Conversa iniciada. Fale normalmente; quando você fizer uma pausa, o avatar responde e volta a ouvir.');
   startListening();
 }
 function endConversation(){
-  conv = false; stopListening(); stopSpeaking();
+  conv = false; stopListening(); releaseMic(); stopSpeaking();
   $('talkBtn').textContent = '🎙️ Começar conversa'; $('talkBtn').classList.remove('on');
   $('caption').textContent = ''; setStatus('Conversa encerrada. Toque para começar de novo.', '');
 }
@@ -529,7 +653,7 @@ canvas.addEventListener('click', e => {
     lipStartLine('olá, tudo bem?'); speaking = true; setTimeout(() => speaking = false, 1300);
     return;
   }
-  unlockAudio();
+  unlockAudio(); ensureAudioCtx();
   if (speaking){ stopSpeaking(); }
   if (!conv) beginConversation(); else { $('talkBtn').textContent = '⏹ Encerrar conversa'; startListening(); }
 });
@@ -539,7 +663,7 @@ $('muteBtn').onclick = () => { voiceOn = !voiceOn; $('muteBtn').textContent = vo
 $('newBtn').onclick = () => { history = []; $('msgs').innerHTML = ''; addMsg('sys', 'Nova conversa.'); };
 $('cfgBtn').onclick = () => $('cfg').showModal();
 $('cfgClose').onclick = () => { $('cfg').close(); saveCfg(); };
-['nameIn','persona','voiceSel','rateIn','pitchIn','silenceSel','provSel','keyIn','modelIn'].forEach(id => $(id).addEventListener('change', saveCfg));
+['nameIn','persona','voiceSel','rateIn','pitchIn','silenceSel','provSel','keyIn','modelIn','listenSel'].forEach(id => $(id).addEventListener('change', saveCfg));
 $('nameIn').addEventListener('input', () => $('nameLbl').textContent = personaName());
 $('testBtn').onclick = () => { unlockAudio(); speak('Oi! Eu sou ' + personaName() + '. Vamos conversar?'); };
 $('calibBtn').onclick = () => { $('cfg').close(); calibrating = true; canvas.classList.add('calib'); setStatus('Toque no centro da boca na foto', ''); };
@@ -551,7 +675,7 @@ $('photoIn').onchange = e => {
 };
 function saveCfg(){
   store('avatar_cfg', {name:$('nameIn').value, persona:$('persona').value, voice:$('voiceSel').value, rate:$('rateIn').value,
-    pitch:$('pitchIn').value, silence:$('silenceSel').value, prov:$('provSel').value, key:$('keyIn').value, model:$('modelIn').value, mouth});
+    pitch:$('pitchIn').value, silence:$('silenceSel').value, prov:$('provSel').value, listen:$('listenSel').value, key:$('keyIn').value, model:$('modelIn').value, mouth});
 }
 
 function updateProvHint(){
@@ -583,13 +707,14 @@ $('welcomeOk').onclick = () => {
   if (c.pitch) $('pitchIn').value = c.pitch;
   if (c.silence) $('silenceSel').value = c.silence;
   if (c.prov) $('provSel').value = c.prov;
+  if (c.listen) $('listenSel').value = c.listen;
   if (c.key) $('keyIn').value = c.key;
   if (c.model) $('modelIn').value = c.model;
   updateProvHint();
   setPhoto(load('avatar_photo') || DEFAULT_PHOTO, c.mouth || DEFAULT_MOUTH);
   requestAnimationFrame(draw);
   if (!c.key || !load('avatar_photo')) setTimeout(() => $('welcome').showModal(), 300);
-  if (!SR) addMsg('sys', 'Aviso: este navegador não oferece reconhecimento de voz. No iPhone use o Safari; no computador, Chrome ou Edge.');
+
 })();
 </script>
 </body>
